@@ -1,63 +1,143 @@
 import express from 'express';
 import cors from 'cors';
-import { FamPayVerifier } from 'fampay-verify';
+import { ImapFlow } from 'imapflow';
+import { simpleParser } from 'mailparser';
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Gmail jis par FamPay payment alerts aate hain
-const GMAIL_USER = process.env.GMAIL_USER || 'shivasilare7667@gmail.com';
-// 16-char Gmail App Password (spaces hata kar) - Render ke Environment me daalein
-const GMAIL_APP_PASSWORD = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+// dono Gmail accounts (Render ke Environment me se)
+const ACCOUNTS = [
+  {
+    user: process.env.GMAIL_USER || '',
+    pass: (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '')
+  },
+  {
+    user: process.env.GMAIL_USER_2 || '',
+    pass: (process.env.GMAIL_APP_PASSWORD_2 || '').replace(/\s+/g, '')
+  }
+].filter(a => a.user && a.pass);
 
-if (!GMAIL_APP_PASSWORD) {
-  console.error('GMAIL_APP_PASSWORD env variable missing hai');
+if (!ACCOUNTS.length) {
+  console.error('Koi GMAIL_USER / GMAIL_APP_PASSWORD env variable nahi mila');
 }
 
-const verifier = new FamPayVerifier({
-  gmail: GMAIL_USER,
-  gmailAppPassword: GMAIL_APP_PASSWORD
-});
-
-// Ek UTR sirf ek hi baar verify ho - replay protection
 const usedUtrs = new Set();
+const WINDOW_MINUTES = 60;
 
 app.get('/', (req, res) => res.json({ ok: true, service: 'shivakirana-verify' }));
-app.get('/health', (req, res) => res.json({ ok: true }));
+app.get('/health', (req, res) => res.json({ ok: true, accounts: ACCOUNTS.length }));
 
-// POST /verify  { "amount": "400.37", "utr": "123456789012" (optional) }
+async function fetchMailsFrom(account) {
+  const client = new ImapFlow({
+    host: 'imap.gmail.com',
+    port: 993,
+    secure: true,
+    auth: { user: account.user, pass: account.pass },
+    logger: false
+  });
+  await client.connect();
+  const mails = [];
+  try {
+    await client.mailboxOpen('INBOX');
+    const total = client.mailbox.exists;
+    if (!total) return mails;
+    const start = Math.max(1, total - 39); // aakhri 40 emails
+    for await (const msg of client.fetch(`${start}:*`, { source: true })) {
+      try {
+        const p = await simpleParser(msg.source);
+        mails.push({
+          subject: p.subject || '',
+          from: p.from?.text || '',
+          text: `${p.subject || ''}\n${p.text || ''}\n${typeof p.html === 'string' ? p.html : ''}`,
+          date: p.date ? p.date.getTime() : Date.now()
+        });
+      } catch (e) { /* skip bad mail */ }
+    }
+  } finally {
+    await client.logout();
+  }
+  return mails;
+}
+
+async function fetchRecentMails() {
+  const all = [];
+  for (const acc of ACCOUNTS) {
+    try {
+      all.push(...await fetchMailsFrom(acc));
+    } catch (e) {
+      console.error('mail fetch fail', acc.user, e.message);
+    }
+  }
+  return all;
+}
+
+function parseCredit(mail) {
+  const t = mail.text
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const U = t.toUpperCase();
+
+  const isCredit = /CREDITED|CREDIT ALERT|RECEIVED|PAYMENT RECEIVED|PAYMENT SUCCESSFUL|DEPOSIT|ADDED TO|MONEY RECEIVED|PAID TO YOU/.test(U);
+  if (!isCredit) return null;
+
+  const am = t.match(/(?:RS\.?|INR|₹)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i)
+    || t.match(/([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:INR|RUPEES)/i);
+  if (!am) return null;
+  const amount = parseFloat(am[1].replace(/,/g, ''));
+  if (!amount) return null;
+
+  const um = U.match(/(?:UTR|RRN|REF(?:ERENCE)?(?:\s*(?:NO|NUMBER|ID))?|TXN\s*(?:ID)?|TRANSACTION\s*(?:ID)?)[:\s#\-]*([0-9A-Z]{6,22})/);
+  const utr = um ? um[1] : '';
+
+  const nm = U.match(/(?:FROM|BY)\s+([A-Z][A-Z ]{2,30}?)(?:\s+ON|\s+REF|$|\()/);
+  const sender = nm ? nm[1].trim() : '';
+
+  return { amount, utr, sender, date: mail.date };
+}
+
+// POST /verify { "amount": "104.00", "utr": "123456789012" (optional) }
 app.post('/verify', async (req, res) => {
   try {
     const { amount, utr } = req.body || {};
-    if (!amount && !utr) {
+    const wantAmount = amount !== undefined && amount !== null && String(amount).trim() !== ''
+      ? parseFloat(String(amount)) : null;
+    const wantUtr = (utr || '').toString().trim();
+
+    if (wantAmount === null && !wantUtr) {
       return res.status(400).json({ verified: false, message: 'amount ya utr zaroori hai' });
     }
-    const payload = {};
-    if (amount !== undefined && amount !== null && String(amount).trim() !== '') {
-      payload.amount = String(amount).trim();
-    }
-    if (utr && String(utr).trim() !== '') {
-      payload.utr = String(utr).trim();
-    }
 
-    const result = await verifier.verifyPayment(payload);
+    const mails = await fetchRecentMails();
+    const now = Date.now();
 
-    if (result && result.verified) {
-      const key = (result.utr || payload.utr || '').trim();
-      if (key && usedUtrs.has(key)) {
-        return res.json({ verified: false, message: 'Ye UTR pehle use ho chuka hai' });
+    for (const mail of mails) {
+      if (now - mail.date > WINDOW_MINUTES * 60 * 1000) continue;
+      const c = parseCredit(mail);
+      if (!c) continue;
+
+      if (wantUtr && c.utr && c.utr.toUpperCase() !== wantUtr.toUpperCase()) continue;
+      if (wantAmount !== null && Math.abs(c.amount - wantAmount) > 0.005) continue;
+
+      const key = c.utr || `${c.amount}-${c.date}`;
+      if (usedUtrs.has(key)) {
+        return res.json({ verified: false, message: 'Ye payment pehle use ho chuka hai' });
       }
-      if (key) usedUtrs.add(key);
+      usedUtrs.add(key);
+
+      return res.json({
+        verified: true,
+        amount: c.amount,
+        utr: c.utr,
+        sender_name: c.sender,
+        message: 'Payment mil gaya'
+      });
     }
 
-    res.json({
-      verified: !!(result && result.verified),
-      amount: result?.amount ?? payload.amount ?? null,
-      utr: result?.utr ?? '',
-      sender_name: result?.sender_name ?? '',
-      message: result?.message ?? ''
-    });
+    res.json({ verified: false, message: 'Payment abhi tak nahi mila' });
   } catch (e) {
     res.status(500).json({ verified: false, message: e?.message || 'verify failed' });
   }
